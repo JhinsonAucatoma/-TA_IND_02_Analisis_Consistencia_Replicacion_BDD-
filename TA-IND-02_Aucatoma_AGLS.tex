@@ -1,0 +1,586 @@
+\documentclass[11pt,a4paper]{article}
+
+% Paquetes obligatorios segun la guia del TA-IND-02
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage[spanish]{babel}
+
+\addto\captionsspanish{%
+    \renewcommand{\tablename}{Tabla}%
+}
+
+\usepackage{csquotes}
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{hyperref}
+\usepackage[style=ieee,backend=biber]{biblatex}
+\usepackage{tikz}
+\usetikzlibrary{shapes.multipart,positioning,fit,backgrounds}
+\usepackage{geometry}
+\geometry{margin=2.5cm}
+\usepackage{xcolor}
+
+\addbibresource{TA-IND-02_Aucatoma_AGLS.bib}
+
+% Configuracion basica de listings (para el fragmento SQL de la Seccion 5)
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  frame=single,
+  captionpos=b,
+  keywordstyle=\color{blue!70!black}\bfseries,
+  commentstyle=\color{gray},
+  showstringspaces=false
+}
+
+\title{TA-IND-02 — Informe Técnico Individual \\[4pt]
+\large Análisis de Consistencia y Replicación en BDD Distribuidas\\
+}
+
+\author{
+Equipo PFC: AGLS -- TiendaTech \\
+Microservicios a cargo del autor: Ventas, Órdenes y Proveedores\\[6pt]
+Estudiante: Jhinson Stalyn Aucatoma Celorio\\
+Docente: Prof. Guerrero Ulloa G.C.\\
+Asignatura: Aplicaciones Distribuidas\\
+Unidad 3 -- Bases de Datos Distribuidas\\
+Período académico: 2026--2027
+}
+\date{12 de julio de 2026}
+
+\begin{document}
+
+\maketitle
+
+% ============================================================
+% RESUMEN 
+% ============================================================
+\section*{Abstract}
+\noindent
+This report analyzes the consistency and replication model that the AGLS -- TiendaTech team has decided to adopt for its Final Course Project (FCP), an e-commerce platform for computer hardware with a compatibility assistant, organized into six microservices (Users and Security, Products, Inventory, Orders, Sales, and Purchase Orders and Suppliers). Although the data architecture has not yet been implemented, the team has already defined that the six microservices will share a \emph{single PostgreSQL instance}, with a \emph{dedicated schema} for each service and both horizontal and vertical fragmentation within that shared database engine. This report places this design decision within the spectrum of consistency models and argues that, since no physical replicas exist, the system will inherit PostgreSQL's native ACID guarantees within each transaction, while schema-based fragmentation will function as a mechanism for logical isolation between services rather than as a mechanism for physical data distribution. In light of the CAP and PACELC frameworks, two alternatives are evaluated: a primary-replica architecture with read replicas and a database-per-service architecture with consistency managed through the Saga pattern (compared in a table based on five technical criteria). The report concludes that the planned model is appropriate for the academic phase of the FCP, although it requires specific mitigation measures before any deployment handling real-world traffic.
+
+
+\section*{Resumen}
+\noindent
+Este informe analiza el modelo de consistencia y replicación que el equipo
+AGLS -- TiendaTech ha decidido adoptar para su proyecto de fin de curso (PFC),
+una plataforma de comercio electrónico de hardware con asistente de
+compatibilidad, organizada en seis microservicios (Usuarios y Seguridad,
+Productos, Inventario, Pedidos, Ventas, y Órdenes y Proveedores). Aunque la
+arquitectura de datos aún no se encuentra implementada, el equipo ya definió
+que los seis microservicios compartirán una \emph{única instancia de
+PostgreSQL}, con un \emph{esquema propio} por servicio y fragmentación
+horizontal y vertical dentro de ese motor compartido. Este informe ubica esa
+decisión de diseño dentro del espectro de consistencia y argumenta que, al no
+existir réplicas físicas, el sistema heredará las garantías ACID nativas del
+motor dentro de cada transacción, mientras que la fragmentación por esquema
+funcionará como mecanismo de aislamiento lógico entre servicios, no como
+mecanismo de distribución física de datos. A la luz de los marcos CAP y
+PACELC se evalúan dos alternativas: réplicas de lectura primario-réplica y
+una arquitectura de base de datos independiente por servicio con consistencia
+gestionada mediante el patrón Saga (contrastadas en una tabla comparativa
+de cinco criterios técnicos). Se concluye que el modelo planificado es
+razonable para la fase académica del PFC, aunque requiere mitigaciones
+concretas antes de cualquier despliegue con tráfico real.
+
+% 1. INTRODUCCION
+\section{Introducción}
+
+El PFC del equipo AGLS -- TiendaTech implementa una plataforma de comercio
+electrónico especializada en hardware informático, cuyo diferenciador funcional
+es un asistente de compatibilidad que ayuda al comprador a verificar si los
+componentes seleccionados (procesador, placa base, memoria, entre otros) son
+físicamente compatibles entre sí antes de finalizar la compra. El sistema está
+organizado en seis microservicios distribuidos entre los integrantes del equipo:
+Usuarios y Seguridad, Productos, Inventario, Pedidos, Ventas, y Órdenes y
+Proveedores. El autor de este informe es responsable de los microservicios de
+\textbf{Ventas} y \textbf{Órdenes y Proveedores}, ambos construidos sobre Java~21
+y Spring Boot.
+
+A diferencia de una arquitectura de microservicios clásica en la que cada
+servicio posee su propia instancia de base de datos independiente, el equipo
+AGLS decidió que los seis microservicios compartan una \emph{única instancia}
+de PostgreSQL, en la cual cada servicio recibe un \emph{esquema} propio
+(\texttt{usuarios\_seguridad}, \texttt{productos}, \texttt{inventario},
+\texttt{pedidos}, \texttt{ventas}, \texttt{ordenes\_proveedores}), y dentro de
+esa instancia se aplican técnicas de fragmentación horizontal y vertical sobre
+las tablas de mayor volumen. Esta decisión de diseño no corresponde a ninguno
+de los dos extremos típicamente discutidos en la literatura de bases de datos
+distribuidas (instancia única sin ningún tipo de separación lógica, frente a
+una base de datos física independiente por servicio); ocupa una posición
+intermedia que debe caracterizarse con precisión.
+
+El presente informe responde a la pregunta orientadora de la unidad:
+\textbf{¿es el modelo de consistencia elegido el óptimo para el dominio del
+sistema?} El objetivo es caracterizar formalmente esta configuración de
+fragmentación por esquema dentro del espectro de consistencia, contrastarla
+con al menos dos alternativas documentadas en la literatura, y sostener una
+postura razonada sobre su optimalidad, sus riesgos y las mitigaciones
+aplicables, con énfasis en los microservicios de Ventas y de Órdenes y
+Proveedores, a cargo del autor.
+
+% 2. MARCO TEORICO
+\section{Marco Teórico}
+
+\subsection{El espectro de modelos de consistencia}
+
+La consistencia en sistemas de almacenamiento distribuido no es una propiedad
+binaria, sino un espectro ordenado por la fuerza de las garantías que ofrece a
+los clientes de las réplicas~\cite{viotti2016}. En un extremo se ubica la
+linealizabilidad (o consistencia fuerte), que exige que toda operación parezca
+ejecutarse de forma instantánea en un punto entre su invocación y su
+reconocimiento, de modo que todas las réplicas y clientes perciban un único
+orden total compatible con el tiempo real~\cite{vansteen2017}. Le sigue la
+consistencia secuencial, que exige un orden total acordado por todos los
+clientes pero relaja la restricción de tiempo real. La consistencia causal
+debilita aún más la garantía, exigiendo solo que se preserve el orden entre
+operaciones causalmente relacionadas. Un caso particular relevante para
+aplicaciones cliente-servidor es la consistencia de lectura de los propios
+cambios (\emph{read-your-writes}), una de las garantías de sesión que,
+combinadas, dan lugar a la consistencia causal~\cite{vansteen2017}. En el
+extremo más débil se encuentra la consistencia eventual, que únicamente
+garantiza que, en ausencia de nuevas escrituras, todas las réplicas
+convergerán eventualmente al mismo valor.
+
+Un trabajo reciente de Myrhorodskyi y Romaniuk sistematiza estos modelos según
+dos enfoques complementarios: uno centrado en los datos (que describe las
+garantías desde la perspectiva del propio sistema de almacenamiento) y otro
+centrado en el cliente (que describe lo que percibe cada proceso que
+interactúa con el sistema), y remarca que la elección entre ambos enfoques de
+análisis debe hacerse considerando explícitamente los compromisos entre
+consistencia, disponibilidad y demora de actualización descritos por CAP y
+PACELC~\cite{myrhorodskyi2025}.
+
+\subsection{Teoremas de compromiso: CAP y PACELC}
+
+El teorema CAP, formalizado por Gilbert y Lynch a partir de la conjetura
+original de Brewer, establece que ante una partición de red un sistema
+distribuido no puede garantizar simultáneamente consistencia y
+disponibilidad; debe sacrificar una de las dos mientras la partición
+persiste~\cite{gilbert2002}. Sin embargo, CAP describe únicamente el
+comportamiento del sistema durante una partición, un evento poco frecuente en
+la mayoría de los despliegues reales. Abadi observó que esta lectura es
+incompleta y propuso la formulación PACELC: en presencia de una Partición, el
+sistema elige entre Availability (disponibilidad) y Consistencia; pero
+\emph{Else} (en operación normal, sin particiones), el sistema elige entre
+Latencia y Consistencia~\cite{abadi2012}. Una revisión reciente sobre el
+diseño integral de sistemas de bases de datos distribuidas remarca que el
+proceso de diseño de estos sistemas no puede tratarse como una decisión
+puntual, sino como un conjunto de decisiones interdependientes que abarcan
+desde el modelo conceptual hasta el despliegue, entre las cuales el
+compromiso PACELC debe leerse de forma continua a lo largo de todo el ciclo de
+vida del sistema~\cite{carvalho2025}.
+
+\subsection{Estrategias de replicación}
+
+La estrategia de replicación determina qué nivel de consistencia es
+alcanzable en la práctica. En la replicación primario-respaldo (o
+\emph{leader-follower}), un único nodo líder acepta todas las escrituras y las
+propaga a uno o más nodos seguidores; si la propagación es síncrona, el
+sistema puede sostener consistencia fuerte a costa de mayor latencia de
+escritura, mientras que si es asíncrona se introduce un retraso de replicación
+(\emph{staleness} acotado) a cambio de menor latencia y mayor disponibilidad de
+lectura~\cite{vansteen2017}. En la replicación multi-líder, varios nodos
+aceptan escrituras de forma independiente, lo que exige mecanismos de
+resolución de conflictos. La replicación sin líder por quorum generaliza este
+enfoque: un cliente escribe y lee de un subconjunto (quorum) de réplicas, y la
+consistencia resultante depende de la superposición entre los quorum de
+lectura ($R$) y escritura ($W$) frente al número total de réplicas ($N$),
+expresada habitualmente como la condición
+\begin{equation}
+  R + W > N,
+  \label{eq:quorum}
+\end{equation}
+que garantiza que todo quorum de lectura intersecte al menos una réplica
+actualizada por el quorum de escritura más reciente~\cite{decandia2007}.
+
+Los sistemas de referencia industrial ilustran los extremos de este espectro.
+Dynamo, el almacén clave-valor de Amazon, prioriza explícitamente la
+disponibilidad mediante replicación sin líder por quorum y consistencia
+eventual con resolución de conflictos del lado del cliente~\cite{decandia2007}.
+En el extremo opuesto, Spanner ofrece consistencia externa apoyándose en
+TrueTime, un servicio de sincronización de relojes con incertidumbre
+acotada~\cite{corbett2013}.
+
+\subsection{Fragmentación de bases de datos distribuidas}
+\label{subsec:fragmentacion}
+
+La fragmentación es la técnica mediante la cual una relación o clase se divide
+en dos o más particiones sin pérdida de información, de modo que la
+combinación de los fragmentos permite reconstruir la relación
+original~\cite{nashat2018}. Nashat y Amer sistematizan tres técnicas
+fundamentales de diseño de bases de datos distribuidas: fragmentación,
+asignación (\emph{allocation}) y replicación, y observan que, aunque suelen
+tratarse por separado en la literatura, su combinación es la que determina el
+comportamiento real del sistema~\cite{nashat2018}. La fragmentación horizontal
+particiona una relación en subconjuntos disjuntos de filas que conservan todas
+las columnas; la fragmentación vertical particiona una relación en
+subconjuntos de columnas que conservan la clave primaria en cada fragmento;
+y la fragmentación mixta combina ambas estrategias en dos pasos sucesivos. Para
+que una fragmentación sea correcta debe cumplir tres condiciones: completitud
+(todo dato de la relación original aparece en algún fragmento), reconstrucción
+(existe un operador relacional -- unión para fragmentos horizontales, junta
+para verticales -- que permite recomponer la relación original a partir de sus
+fragmentos) y disyunción (ningún dato aparece en más de un fragmento, salvo la
+clave primaria en fragmentación vertical)~\cite{nashat2018}. Formalmente, si
+una relación $R$ se descompone en fragmentos $R_1, R_2, \ldots, R_n$, debe
+existir un operador $\nabla$ tal que
+\begin{equation}
+  R = R_1 \, \nabla \, R_2 \, \nabla \, \cdots \, \nabla \, R_n.
+  \label{eq:reconstruccion}
+\end{equation}
+
+La fragmentación, tal como la describe la literatura clásica de bases de
+datos distribuidas, fue diseñada originalmente para distribuir físicamente
+los fragmentos entre distintos nodos de una red. Sin embargo, un caso de
+estudio sobre el diseño de una base de datos distribuida para un portal de
+viajes basado en microservicios en la nube muestra que las mismas técnicas de
+fragmentación (horizontal, vertical y mixta), junto con mecanismos de
+asignación e integración de datos mediante álgebra relacional, pueden
+aplicarse también como criterio de \emph{organización lógica} de los datos
+dentro de una arquitectura de microservicios, incluso cuando la asignación
+final de los fragmentos no implica nodos físicos independientes para cada
+servicio~\cite{barua2023}. En la misma línea, un antecedente enfocado en el
+particionamiento físico para el procesamiento rápido de consultas sobre
+grandes almacenes de datos muestra que la selección de predicados de
+fragmentación debe basarse en criterios cuantitativos (frecuencia de acceso,
+selectividad, volumen) propios de la carga de trabajo real del sistema, y no
+en un criterio genérico~\cite{kechar2019}.
+
+\subsection{Consistencia e integridad referencial en microservicios sobre un
+motor de base de datos compartido}
+
+Para caracterizar el modelo de TiendaTech conviene distinguir entre dos
+patrones que frecuentemente suelen ser confundidos en la literatura de
+microservicios: el patrón ``base de datos por servicio''
+(\emph{database-per-service}), en el que cada microservicio posee su propio
+motor de base de datos físicamente independiente, y el patrón de
+\emph{esquema por servicio} sobre un motor compartido, en el que todos los
+servicios residen en la misma instancia física pero cada uno posee un espacio
+de nombres (esquema) propio. Laigner, Zhou y Vaz Salles argumentan que el
+patrón database-per-service, si bien favorece el aislamiento de fallos a
+nivel de microservicio, traslada una carga sustancial de gestión de datos
+hacia la capa de aplicación, obligando a los equipos de desarrollo a resolver
+manualmente problemas de integridad referencial y consistencia entre
+servicios que antes resolvía el motor de base de datos de forma
+nativa~\cite{laigner2021}. Este mismo problema es analizado en profundidad por
+Kanwal et al., quienes muestran que, al eliminarse las restricciones de clave
+foránea nativas del motor relacional entre los límites de los
+microservicios, la integridad referencial debe sostenerse mediante mecanismos
+alternativos -- validación por API síncrona, comunicación orientada a eventos,
+o el patrón Saga con transacciones compensatorias -- cada uno con distintos
+compromisos entre consistencia, disponibilidad y complejidad
+operativa~\cite{kanwal2025}. Shabani et al. complementan esta discusión desde
+una perspectiva arquitectónica más general, mostrando que la descomposición de
+un sistema monolítico en microservicios introduce ganancias de escalabilidad y
+mantenibilidad, pero a costa de mayor complejidad de coordinación entre los
+componentes distribuidos~\cite{shabani2021}.
+
+El modelo de TiendaTech se ubica precisamente en un punto intermedio entre
+estos dos extremos: al compartir una única instancia física pero separar los
+datos por esquema, el equipo conserva la posibilidad de que el motor de
+PostgreSQL garantice consistencia fuerte dentro de una misma transacción, aun
+cuando esta involucre tablas de más de un esquema, evitando así el problema
+de integridad referencial entre servicios que describen Laigner et al.\ y
+Kanwal et al.\ para el caso de bases de datos físicamente independientes.
+
+% 3. ANALISIS DEL MODELO DE CONSISTENCIA DEL PFC
+\section{Análisis del Modelo de Consistencia del PFC}
+\label{sec:analisis}
+
+\subsection{Caracterización del modelo definido para el PFC}
+
+El equipo AGLS -- TiendaTech aún no ha implementado la arquitectura de datos
+del sistema; sin embargo, ya tomó la decisión de diseño que se analiza en
+este informe: los seis microservicios se desplegarán sobre una \emph{única
+instancia} de PostgreSQL, en lugar de sobre bases de datos físicamente
+independientes. Dentro de esa instancia, cada microservicio tendrá un
+esquema propio: \texttt{usuarios\_seguridad}, \texttt{productos},
+\texttt{inventario}, \texttt{pedidos}, \texttt{ventas} y
+\texttt{ordenes\_proveedores}, estos dos últimos a cargo del autor. La
+separación por esquema constituye, en los términos del marco teórico de la
+Sección~\ref{subsec:fragmentacion}, una forma de \emph{fragmentación vertical
+a nivel de servicio}: en lugar de fragmentar una relación en columnas, se
+fragmenta el modelo de datos completo del sistema en subconjuntos de tablas
+(uno por dominio de negocio), cada uno bajo la propiedad exclusiva de un
+microservicio. A esto se sumará fragmentación horizontal sobre las tablas de
+mayor volumen dentro de los esquemas de \texttt{ventas} y
+\texttt{ordenes\_proveedores}. El criterio exacto de esa fragmentación
+horizontal (por ejemplo, partición de la tabla de ventas por rango de fechas,
+o de órdenes por estado o proveedor) es todavía una decisión pendiente de
+definir en el equipo, y se recomienda fijarla antes de la implementación,
+según los criterios cuantitativos de frecuencia de acceso y volumen que
+señala la literatura de fragmentación~\cite{nashat2018, kechar2019}.
+
+El Listado~\ref{lst:esquemas} muestra la sentencia con la que se creará cada
+esquema al momento de implementar el modelo.
+
+\begin{lstlisting}[caption={Creación planificada de los esquemas para los microservicios de Ventas y de Órdenes y Proveedores.}, label={lst:esquemas}, language=SQL]
+CREATE SCHEMA IF NOT EXISTS ventas;
+CREATE SCHEMA IF NOT EXISTS ordenes_proveedores;
+
+-- Cada esquema sera administrado exclusivamente por su microservicio;
+-- no se definiran claves foraneas fisicas que crucen esquemas.
+\end{lstlisting}
+
+La Figura~\ref{fig:topologia} ilustra la topología planificada: una única
+instancia física que alojará los seis esquemas, con fragmentación horizontal
+dentro de los esquemas de mayor volumen transaccional.
+
+\begin{figure}[h]
+  \centering
+  \begin{tikzpicture}[
+      schema/.style={draw, rounded corners, minimum width=2.6cm, minimum height=0.9cm, align=center, font=\small},
+      frag/.style={draw, minimum width=1.15cm, minimum height=0.6cm, font=\scriptsize, fill=gray!12},
+      instancia/.style={draw, thick, rounded corners, inner sep=10pt}
+    ]
+    % Contenedor: instancia unica
+    \node[instancia, fit={(-5.6,-2.3) (5.6,2.6)}, label={[font=\small\bfseries]above:Instancia única PostgreSQL (TiendaTech)}] (inst) {};
+
+    % Esquemas de otros microservicios (arriba)
+    \node[schema] (us) at (-4.0,1.6) {usuarios\_\\seguridad};
+    \node[schema] (pr) at (-1.3,1.6) {productos};
+    \node[schema] (inv) at (1.3,1.6) {inventario};
+    \node[schema] (ped) at (4.0,1.6) {pedidos};
+
+    % Esquemas a cargo del autor (abajo), con fragmentacion horizontal
+    \node[schema, minimum width=3.4cm] (ven) at (-2.2,-0.9) {ventas};
+    \node[frag] (v1) at (-3.1,-1.9) {Frag.\ 1};
+    \node[frag] (v2) at (-2.2,-1.9) {Frag.\ 2};
+    \node[frag] (v3) at (-1.3,-1.9) {Frag.\ $n$};
+
+    \node[schema, minimum width=3.6cm] (ord) at (2.4,-0.9) {ordenes\_\\proveedores};
+    \node[frag] (o1) at (1.5,-1.9) {Frag.\ 1};
+    \node[frag] (o2) at (2.4,-1.9) {Frag.\ 2};
+    \node[frag] (o3) at (3.3,-1.9) {Frag.\ $n$};
+
+    \draw[-latex] (ven) -- (v1); \draw[-latex] (ven) -- (v2); \draw[-latex] (ven) -- (v3);
+    \draw[-latex] (ord) -- (o1); \draw[-latex] (ord) -- (o2); \draw[-latex] (ord) -- (o3);
+
+    % Relacion logica (no FK fisica) entre esquemas del autor e Inventario/Pedidos
+    \draw[dashed, -latex, gray] (ven) -- node[midway, font=\tiny, fill=white] {consulta lógica} (inv);
+    \draw[dashed, -latex, gray] (ord) -- node[midway, font=\tiny, fill=white] {consulta lógica} (ped);
+  \end{tikzpicture}
+  \caption{Topología del modelo de datos de TiendaTech: instancia única de
+  PostgreSQL con seis esquemas (uno por microservicio) y fragmentación
+  horizontal dentro de los esquemas de Ventas y de Órdenes y Proveedores, a
+  cargo del autor. Las líneas discontinuas representan referencias lógicas
+  entre esquemas, no restricciones de clave foránea física.}
+  \label{fig:topologia}
+\end{figure}
+
+Como se aprecia en la Figura~\ref{fig:topologia}, no se definirán claves
+foráneas físicas que crucen los límites de un esquema hacia otro; cualquier
+verificación entre, por ejemplo, el esquema de \texttt{ventas} y el de
+\texttt{inventario} (para confirmar disponibilidad de stock) o entre
+\texttt{ordenes\_proveedores} y \texttt{pedidos}, deberá resolverse a nivel
+lógico. Este informe identifica aquí una decisión de diseño que el equipo
+todavía no ha cerrado y de la que depende directamente el resto del
+análisis: si esa verificación cruzada se implementa como una consulta SQL
+dentro de la \emph{misma transacción} (posible porque los seis esquemas
+comparten el mismo motor), TiendaTech conservará una ventaja real de
+consistencia fuerte intra-instancia; si en cambio se implementa como una
+llamada REST entre microservicios -- aun compartiendo la misma instancia
+física --, el sistema quedará expuesto al mismo problema de integridad
+referencial entre servicios que documentan Kanwal et al.\ para el patrón
+database-per-service~\cite{kanwal2025}. El resto de este análisis asume la
+primera opción por ser la que aprovecha la ventaja específica de compartir
+una única instancia, pero se recomienda al equipo definir este punto de
+forma explícita antes de implementar los microservicios de Ventas y de
+Órdenes y Proveedores.
+
+\subsection{Justificación técnica ligada al dominio bajo CAP/PACELC}
+
+Bajo el teorema CAP, un sistema de una sola instancia física no puede, por
+definición, tolerar particiones de red: no hay una segunda réplica con la
+cual particionarse, de modo que el sistema será \emph{CA} en el mejor de los
+casos, y su disponibilidad dependerá enteramente de ese nodo
+físico~\cite{gilbert2002}. Bajo PACELC, tampoco habrá un compromiso entre
+latencia y consistencia que gestionar mediante replicación, porque no habrá
+réplicas cuya propagación coordinar~\cite{abadi2012}; en cambio, los seis
+esquemas competirán por los mismos recursos físicos (CPU, memoria,
+conexiones), lo que acopla el rendimiento de servicios con patrones de acceso
+muy distintos: las consultas de \texttt{productos} e \texttt{inventario}
+serán mayormente de lectura y alta concurrencia, mientras que las escrituras
+de \texttt{ventas} y \texttt{ordenes\_proveedores} ocurrirán en ventanas
+críticas de negocio (checkout, confirmación de pedidos a proveedores), donde
+una lectura obsoleta del stock puede traducirse en sobreventa.
+
+Fragmentar por esquema en lugar de separar cada microservicio en una base de
+datos física independiente tiene una consecuencia directa sobre este
+análisis: si el equipo resuelve las operaciones entre esquemas mediante SQL
+dentro de la misma transacción (Sección~\ref{sec:analisis}), las operaciones
+que toquen más de un esquema -- como el descuento de stock en
+\texttt{inventario} al confirmarse una venta en \texttt{ventas} -- podrán
+beneficiarse de las garantías ACID nativas del motor, evitando el problema de
+integridad referencial entre servicios que documentan Kanwal et
+al.~\cite{kanwal2025} y Laigner et al.~\cite{laigner2021} para el patrón
+database-per-service. Esta seguiría siendo la ventaja concreta del modelo
+elegido por el equipo AGLS frente a una arquitectura de microservicios
+``pura'', siempre que se confirme esa decisión de comunicación entre
+esquemas. El costo de esta decisión no aparece en el eje de la consistencia,
+sino en el de la disponibilidad, la tolerancia a fallos y el acoplamiento de
+rendimiento entre los seis microservicios, incluidos los dos a cargo del
+autor.
+
+% ============================================================
+% 4. EVALUACION DE ALTERNATIVAS
+% ============================================================
+\section{Evaluación de Alternativas}
+
+Se contrastan a continuación dos alternativas frente al modelo planificado
+(instancia única con esquemas y fragmentación intra-instancia), seleccionadas
+por representar dos direcciones de evolución documentadas en la literatura: una
+alternativa conservadora que añade réplicas de lectura sin modificar el
+esquema de propiedad de los datos, y una alternativa más agresiva que separa
+físicamente cada microservicio en su propia base de datos, adoptando el patrón
+Saga para sostener la consistencia entre servicios.
+
+\subsection{Alternativa A: réplicas de lectura sobre la instancia planificada}
+
+PostgreSQL soporta nativamente \emph{streaming replication}: la instancia
+primaria continuaría alojando los seis esquemas y recibiendo todas las
+escrituras, mientras que una o más réplicas de solo lectura atenderían las
+consultas de mayor volumen (particularmente las de \texttt{productos} e
+\texttt{inventario}, y las lecturas de catálogo dentro de
+\texttt{ventas})~\cite{vansteen2017}. Esta alternativa no modifica el modelo
+de esquema por servicio ni la fragmentación intra-instancia; únicamente añade
+un mecanismo de replicación física por encima del modelo planificado.
+
+\subsection{Alternativa B: base de datos independiente por microservicio con patrón Saga}
+
+En este esquema, cada uno de los seis microservicios --incluidos Ventas y
+Órdenes y Proveedores-- pasaría a operar sobre su propia instancia física de
+base de datos, siguiendo el patrón \emph{database-per-service}. La integridad
+referencial entre servicios, al perderse las claves foráneas físicas y la
+transacción compartida, debería sostenerse mediante el patrón Saga
+(coreografía basada en eventos u orquestación centralizada), con
+transacciones compensatorias ante fallos parciales~\cite{kanwal2025,
+laigner2021}. Esta alternativa maximiza el aislamiento de fallos entre
+microservicios, pero introduce consistencia eventual en operaciones que, en
+el modelo planificado, podrían resolverse dentro de una misma transacción.
+
+\subsection{Tabla comparativa}
+
+La Tabla~\ref{tab:comparacion} resume el contraste entre el modelo actual y
+las dos alternativas según cinco criterios técnicos.
+
+\begin{table}[h]
+\centering
+\caption{Comparación del modelo planificado (instancia única con esquemas) frente a
+dos alternativas.}
+\label{tab:comparacion}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Criterio} & \textbf{Planificado: esquemas} & \textbf{A: réplicas} & \textbf{B: BD por servicio} \\
+& \textbf{en instancia única} & \textbf{de lectura} & \textbf{+ patrón Saga} \\
+\midrule
+Consistencia entre & Fuerte (misma & Fuerte en escritura; & Eventual entre \\
+esquemas/servicios & transacción posible) & \emph{staleness} en lectura & servicios \\
+\addlinespace
+Disponibilidad & Nula ante fallo & Alta para lecturas; & Muy alta; aislamiento \\
+ & del nodo (SPOF total) & primario sigue siendo SPOF & de fallos por servicio \\
+\addlinespace
+Latencia & Baja, pero con & Baja en escritura; & Baja por servicio; mayor \\
+ & contención entre esquemas & muy baja en lectura & en operaciones Saga \\
+\addlinespace
+Integridad & Posible vía transacción & Igual que el modelo & Requiere Saga o \\
+referencial & compartida intra-instancia & actual (no cambia) & validación por evento \\
+\addlinespace
+Complejidad & Mínima (solo & Moderada (\emph{failover}, & Alta (coreografía/ \\
+operativa & separación lógica) & monitoreo de retraso) & orquestación, compensación) \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% 5. DISCUSION CRITICA
+\section{Discusión Crítica}
+
+La respuesta a la pregunta orientadora es que el modelo planificado (una
+única instancia de PostgreSQL con esquemas por microservicio y fragmentación
+intra-instancia) resulta \textbf{razonable para la fase académica del PFC,
+aunque no óptimo a mediano plazo}. Es razonable porque, si el equipo resuelve
+las operaciones entre esquemas mediante SQL dentro de la misma transacción,
+preserva la posibilidad de consistencia fuerte entre \texttt{ventas} e
+\texttt{inventario} en el momento crítico del descuento de stock, evitando el
+problema de integridad referencial entre servicios que documentan Kanwal et
+al.~\cite{kanwal2025} y Laigner et al.~\cite{laigner2021} para arquitecturas
+con bases de datos físicamente independientes. No es óptimo a mediano plazo
+porque, bajo CAP, la ausencia de réplicas convierte cualquier interrupción del
+nodo único en una pérdida completa de disponibilidad para los seis
+microservicios a la vez, y porque, bajo PACELC, el acoplamiento de recursos
+entre esquemas de patrones de acceso muy distintos (lecturas intensivas de
+\texttt{productos} e \texttt{inventario} frente a escrituras críticas de
+\texttt{ventas} y \texttt{ordenes\_proveedores}) puede degradar el rendimiento
+de un servicio por la carga de otro.
+
+De las dos alternativas evaluadas, la Alternativa A (réplicas de lectura)
+es preferible en el corto y mediano plazo: no obliga a renunciar a la ventaja
+de integridad referencial intra-transacción que el modelo planificado ya
+ofrece entre los esquemas del autor y los de Inventario y Pedidos. La
+Alternativa B, aunque atractiva por su aislamiento de fallos, introduce
+exactamente el problema de integridad referencial entre servicios que el
+modelo planificado evitaría sin costo adicional, y exige una inversión de
+ingeniería (sagas, mecanismos de compensación) que no se justifica mientras
+el sistema esté en fase académica con tráfico reducido.
+
+Esta conclusión tiene tres limitaciones que hay que reconocer. La primera, y
+la más importante, es la que ya se señaló en la Sección~\ref{sec:analisis}:
+todo este análisis asume que el equipo resolverá las consultas entre esquemas
+mediante SQL dentro de la misma transacción. Si en cambio se opta por
+resolverlas mediante llamadas REST entre microservicios, aun compartiendo la
+misma instancia física, la ventaja de consistencia fuerte descrita en este
+informe desaparece, y TiendaTech quedaría, de hecho, ante el mismo problema
+de integridad referencial entre servicios que enfrenta cualquier arquitectura
+database-per-service. Esta decisión debe cerrarse antes de implementar los
+microservicios de Ventas y de Órdenes y Proveedores. Segunda, la Alternativa
+A no resuelve el punto único de fallo del nodo primario para las escrituras;
+una mitigación razonable es acompañarla de un mecanismo de \emph{failover}
+automático, como Patroni o repmgr, antes de cualquier despliegue con tráfico
+real. Tercera, compartir los recursos de cómputo entre los seis esquemas exige
+un manejo cuidadoso de la concurrencia de conexiones,  por ejemplo, mediante
+un \emph{pooler} de conexiones, para que las lecturas intensivas de un
+esquema no degraden la latencia de las escrituras críticas de otro. Dado que
+el PFC se encuentra en fase académica, es razonable posponer estas
+mitigaciones hasta una fase de escalamiento real, siempre que el equipo las
+documente como decisiones pendientes y no como un descuido de diseño.
+
+% 6. CONCLUSIONES
+\section{Conclusiones}
+
+\begin{enumerate}
+    \item El equipo AGLS -- TiendaTech definió una arquitectura basada en una única instancia de PostgreSQL con un esquema por servicio y fragmentación horizontal y vertical. Aunque aún no ha sido implementada, esta propuesta constituye una solución intermedia entre una base de datos compartida y el enfoque de una base de datos independiente por microservicio.
+
+    \item Si las operaciones entre esquemas se ejecutan mediante transacciones SQL, será posible mantener consistencia fuerte e integridad referencial entre los distintos servicios, evitando parte de la complejidad asociada al patrón \emph{database-per-service}. No obstante, este mecanismo aún debe ser confirmado por el equipo.
+
+    \item Desde la perspectiva de los modelos CAP y PACELC, el principal riesgo no está relacionado con las particiones de red, sino con la dependencia de una única instancia de base de datos y el posible impacto en el rendimiento al compartir recursos entre varios esquemas.
+
+    \item Entre las alternativas analizadas, incorporar réplicas de lectura sobre la arquitectura planificada resulta más conveniente que migrar a una base de datos por microservicio con el patrón Saga, ya que mejora la escalabilidad sin perder las ventajas de las transacciones locales.
+
+    \item En conjunto, la arquitectura propuesta es adecuada para la fase académica del PFC, siempre que se definan los mecanismos de comunicación entre esquemas y se establezcan medidas de alta disponibilidad, como réplicas de lectura, \emph{failover} automático y gestión de la concurrencia de conexiones, antes de un despliegue con tráfico real.
+\end{enumerate}
+
+% 7. DECLARACION DE USO DE IA GENERATIVA
+\section{Declaración de Uso de IA Generativa}
+
+Para la elaboración de este informe se utilizó el asistente de IA generativa
+Claude. Toda la redacción del análisis, la evaluación de
+alternativas y la postura crítica frente a la pregunta orientadora(incluida
+la caracterización del modelo de datos planificado por el equipo AGLS y la
+decisión sobre cuál alternativa resulta preferible) fue elaborada por el
+autor a partir de su conocimiento directo del PFC. La IA se utilizó como
+apoyo de redacción: para dar coherencia al texto, conectar mejor las ideas
+expuestas por el autor y mejorar la claridad de la redacción final, tanto en
+el marco teórico como en las respuestas de análisis propio. También se usó
+para la verificación de DOI de las fuentes académicas citadas. La
+postura crítica final del informe (la evaluación de si el modelo es óptimo
+y la elección entre alternativas) es del autor y fue revisada y validada
+por él antes de la entrega.
+
+% REFERENCIAS
+\clearpage
+\printbibliography[title={Referencias}]
+
+\end{document}
