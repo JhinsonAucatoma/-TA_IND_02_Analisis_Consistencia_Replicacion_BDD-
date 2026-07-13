@@ -1,0 +1,18 @@
+datasources:
+  cuenca:
+    url: jdbc:postgresql://localhost:5442/banco_cuenca
+    username: banco
+    password: banco123
+    driver-class-name: org.postgresql.Driver
+
+  quito:
+    url: jdbc:postgresql://localhost:5443/banco_quito
+    username: banco
+    password: banco123
+    driver-class-name: org.postgresql.Driver
+
+  guayaquil:
+    url: jdbc:postgresql://localhost:5444/banco_guayaquil
+    username: banco
+    password: banco123
+    driver-class-name: org.postgresql.Driver
